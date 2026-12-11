@@ -307,7 +307,18 @@ export default function App() {
       if (res.status === 401) {
         throw new Error('Autenticazione RPC rifiutata (verifica rpcuser e rpcpassword).');
       }
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: { result?: unknown; error?: { code?: number; message?: string } | null };
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        if (res.status === 500 && rawText.includes('Work queue depth exceeded')) {
+          throw new Error(
+            'Nodo occupato: coda RPC piena (Work queue depth exceeded). Aggiungi rpcworkqueue=256 e rpcthreads=16 in VRSC.conf oppure attendi il completamento del rescan.',
+          );
+        }
+        throw new Error(`Risposta non JSON (HTTP ${res.status}): ${rawText.slice(0, 160)}`);
+      }
       if (data.error) {
         throw new Error(data.error.message || `Errore RPC ${data.error.code ?? ''}`);
       }
@@ -386,6 +397,8 @@ export default function App() {
       `rpcpassword=${confPass.trim() || 'veruspass'}`,
       `rpcport=${confPort.trim() || '27486'}`,
       'rpcallowip=127.0.0.1',
+      'rpcworkqueue=256',
+      'rpcthreads=16',
     ];
     if (confTxIndex) lines.push('txindex=1');
     return `${lines.join('\r\n')}\r\n`;

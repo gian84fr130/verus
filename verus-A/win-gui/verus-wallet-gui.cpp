@@ -123,6 +123,8 @@ struct AddrEntry {
 struct PollResult {
     bool connected = false;
     bool daemon_running = false;
+    bool busy_warming = false;
+    bool lists_fetched = false;
     std::string error_msg;
     std::string chain = "VRSC";
     int64_t blocks = 0;
@@ -218,8 +220,11 @@ WNDPROC g_orig_console_in_proc = nullptr;
 // State
 std::atomic<bool> g_poll_in_flight{false};
 std::atomic<bool> g_busy_operation{false};
+std::atomic<bool> g_console_busy{false};
 std::atomic<bool> g_params_downloading{false};
 std::atomic<bool> g_manual_refresh{false};
+std::atomic<bool> g_force_full_poll{true};
+std::atomic<int> g_poll_backoff_ticks{0};
 std::atomic<bool> g_stopping_node{false};
 std::atomic<bool> g_closing{false};
 
@@ -227,6 +232,8 @@ std::mutex g_state_mutex;
 PollResult g_latest_poll;
 std::vector<TxEntry> g_all_transactions;
 std::vector<AddrEntry> g_all_addresses;
+int64_t g_last_tx_blocks = -1;
+int64_t g_last_tx_count = -1;
 HANDLE g_daemon_process = nullptr;
 DWORD g_daemon_pid = 0;
 
@@ -374,7 +381,8 @@ bool ensure_vrsc_conf_exists(const std::wstring& datadir, const std::wstring& co
     }
     std::string existing = read_file_utf8(conf_path);
     RpcConfig cfg = parse_vrsc_conf(existing);
-    if (!existing.empty() && !cfg.user.empty() && !cfg.password.empty()) {
+    if (!existing.empty() && !cfg.user.empty() && !cfg.password.empty() &&
+        cfg.has_workqueue && cfg.has_threads) {
         return true;
     }
 
@@ -383,6 +391,12 @@ bool ensure_vrsc_conf_exists(const std::wstring& datadir, const std::wstring& co
         to_append += "server=1\r\n";
         to_append += "rpcport=27486\r\n";
         to_append += "rpcallowip=127.0.0.1\r\n";
+    }
+    if (!cfg.has_workqueue) {
+        to_append += "rpcworkqueue=256\r\n";
+    }
+    if (!cfg.has_threads) {
+        to_append += "rpcthreads=16\r\n";
     }
     if (cfg.user.empty()) {
         to_append += "rpcuser=verusgui_" + generate_random_token(8) + "\r\n";
@@ -432,7 +446,14 @@ bool call_verus_rpc(const RpcConfig& cfg,
                     const std::vector<JsonValue>& params,
                     JsonValue& result_out,
                     std::string& error_out,
-                    int receive_timeout_ms = 15000) {
+                    int receive_timeout_ms = 20000,
+                    int* rpc_code_out = nullptr,
+                    DWORD* http_status_out = nullptr,
+                    bool* timed_out_out = nullptr) {
+    if (rpc_code_out) *rpc_code_out = 0;
+    if (http_status_out) *http_status_out = 0;
+    if (timed_out_out) *timed_out_out = false;
+
     if (cfg.user.empty() || cfg.password.empty()) {
         error_out = "Credenziali RPC mancanti in VRSC.conf.";
         return false;
@@ -487,7 +508,8 @@ bool call_verus_rpc(const RpcConfig& cfg,
         if (err_code == ERROR_WINHTTP_CANNOT_CONNECT) {
             error_out = "Nodo verusd non raggiungibile (avvia il nodo).";
         } else if (err_code == ERROR_WINHTTP_TIMEOUT) {
-            error_out = "Timeout richiesta RPC.";
+            if (timed_out_out) *timed_out_out = true;
+            error_out = "Timeout richiesta RPC (il nodo sta elaborando un rescan o molti blocchi).";
         } else {
             error_out = "Errore connessione RPC (" + std::to_string(err_code) + ").";
         }
@@ -499,7 +521,12 @@ bool call_verus_rpc(const RpcConfig& cfg,
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
-        error_out = "Nessuna risposta da verusd (" + std::to_string(err_code) + ").";
+        if (err_code == ERROR_WINHTTP_TIMEOUT) {
+            if (timed_out_out) *timed_out_out = true;
+            error_out = "Timeout risposta da verusd (operazione pesante o rescan in corso).";
+        } else {
+            error_out = "Nessuna risposta da verusd (" + std::to_string(err_code) + ").";
+        }
         return false;
     }
 
@@ -511,6 +538,7 @@ bool call_verus_rpc(const RpcConfig& cfg,
                         &status_code,
                         &status_sz,
                         WINHTTP_NO_HEADER_INDEX);
+    if (http_status_out) *http_status_out = status_code;
 
     std::string resp_body;
     DWORD avail = 0;
@@ -542,7 +570,11 @@ bool call_verus_rpc(const RpcConfig& cfg,
     JsonValue root;
     std::string jerr;
     if (!parse_json(resp_body, root, jerr)) {
-        error_out = "Risposta non JSON (HTTP " + std::to_string(status_code) + "): " + resp_body.substr(0, 180);
+        if (status_code == 500 && resp_body.find("Work queue depth exceeded") != std::string::npos) {
+            error_out = "Nodo occupato: coda RPC piena (HTTP 500). Attendi il completamento del rescan/sincronizzazione.";
+        } else {
+            error_out = "Risposta non JSON (HTTP " + std::to_string(status_code) + "): " + resp_body.substr(0, 180);
+        }
         return false;
     }
 
@@ -550,8 +582,13 @@ bool call_verus_rpc(const RpcConfig& cfg,
     if (err_obj && !err_obj->is_null()) {
         std::string msg = err_obj->get_string("message");
         int64_t code = err_obj->get_int64("code", 0);
+        if (rpc_code_out) *rpc_code_out = static_cast<int>(code);
         if (msg.empty()) msg = json_dump(*err_obj);
-        error_out = "RPC (" + std::to_string(code) + "): " + msg;
+        if (code == -28) {
+            error_out = "Avvio nodo / caricamento blocchi in corso (" + msg + ")";
+        } else {
+            error_out = "RPC (" + std::to_string(code) + "): " + msg;
+        }
         return false;
     }
 
@@ -673,7 +710,11 @@ void populate_addr_listview() {
     InvalidateRect(g_list_addr, nullptr, TRUE);
 }
 
-void trigger_poll() {
+void trigger_poll(bool force_full = false) {
+    if (force_full) {
+        g_force_full_poll = true;
+        g_poll_backoff_ticks = 0;
+    }
     if (g_poll_in_flight.exchange(true)) return;
     RpcConfig cfg = load_active_rpc_config();
     bool daemon_running = is_managed_daemon_running();
@@ -681,11 +722,17 @@ void trigger_poll() {
     std::thread([cfg, daemon_running]() {
         auto* pr = new PollResult();
         pr->daemon_running = daemon_running;
+        bool do_full = g_force_full_poll.exchange(false);
 
         JsonValue info_res;
         std::string err;
-        if (!call_verus_rpc(cfg, "getblockchaininfo", {}, info_res, err, 8000)) {
+        int rpc_code = 0;
+        DWORD http_status = 0;
+        bool timed_out = false;
+
+        if (!call_verus_rpc(cfg, "getblockchaininfo", {}, info_res, err, 20000, &rpc_code, &http_status, &timed_out)) {
             pr->connected = false;
+            pr->busy_warming = (http_status == 500 || rpc_code == -28 || timed_out);
             pr->error_msg = err;
             if (g_hwnd && !g_closing.load()) PostMessageW(g_hwnd, WM_APP_POLL_DONE, 0, reinterpret_cast<LPARAM>(pr));
             else delete pr;
@@ -699,51 +746,75 @@ void trigger_poll() {
         pr->verification_progress = info_res.get_double("verificationprogress", 0.0);
 
         JsonValue net_res;
-        if (call_verus_rpc(cfg, "getnetworkinfo", {}, net_res, err, 5000)) {
+        if (call_verus_rpc(cfg, "getnetworkinfo", {}, net_res, err, 10000, &rpc_code, &http_status, &timed_out)) {
             pr->connections = net_res.get_int64("connections", 0);
+        } else if (http_status == 500 || rpc_code == -28 || timed_out) {
+            pr->busy_warming = true;
         }
 
         JsonValue wal_res;
-        if (call_verus_rpc(cfg, "getwalletinfo", {}, wal_res, err, 8000)) {
+        bool got_wallet = call_verus_rpc(cfg, "getwalletinfo", {}, wal_res, err, 20000, &rpc_code, &http_status, &timed_out);
+        if (got_wallet) {
             pr->balance = wal_res.get_double("balance", 0.0);
             pr->unconfirmed_balance = wal_res.get_double("unconfirmed_balance", 0.0);
             pr->immature_balance = wal_res.get_double("immature_balance", 0.0);
             pr->txcount = wal_res.get_int64("txcount", 0);
+        } else if (http_status == 500 || rpc_code == -28 || timed_out) {
+            pr->busy_warming = true;
         }
 
-        JsonValue tx_res;
-        if (call_verus_rpc(cfg, "listtransactions", {
-                JsonValue::make_string("*"),
-                JsonValue::make_number(150),
-                JsonValue::make_number(0),
-                JsonValue::make_bool(true)
-            }, tx_res, err, 10000) && tx_res.is_array()) {
-            for (const auto& item : tx_res.arr_val) {
-                TxEntry t;
-                t.time = item.get_int64("time", 0);
-                t.category = item.get_string("category", "");
-                t.amount = item.get_double("amount", 0.0);
-                t.confirmations = item.get_int64("confirmations", 0);
-                t.address = item.get_string("address", "");
-                t.txid = item.get_string("txid", "");
-                pr->transactions.push_back(std::move(t));
+        bool need_lists = false;
+        if (got_wallet && !pr->busy_warming) {
+            std::lock_guard<std::mutex> lk(g_state_mutex);
+            need_lists = do_full ||
+                         g_last_tx_count < 0 ||
+                         pr->txcount != g_last_tx_count ||
+                         pr->blocks != g_last_tx_blocks ||
+                         pr->unconfirmed_balance != 0.0;
+        }
+
+        if (need_lists) {
+            JsonValue tx_res;
+            if (call_verus_rpc(cfg, "listtransactions", {
+                    JsonValue::make_string("*"),
+                    JsonValue::make_number(150),
+                    JsonValue::make_number(0),
+                    JsonValue::make_bool(true)
+                }, tx_res, err, 30000, &rpc_code, &http_status, &timed_out) && tx_res.is_array()) {
+                for (const auto& item : tx_res.arr_val) {
+                    TxEntry t;
+                    t.time = item.get_int64("time", 0);
+                    t.category = item.get_string("category", "");
+                    t.amount = item.get_double("amount", 0.0);
+                    t.confirmations = item.get_int64("confirmations", 0);
+                    t.address = item.get_string("address", "");
+                    t.txid = item.get_string("txid", "");
+                    pr->transactions.push_back(std::move(t));
+                }
+                std::reverse(pr->transactions.begin(), pr->transactions.end());
+                pr->lists_fetched = true;
+            } else if (http_status == 500 || rpc_code == -28 || timed_out) {
+                pr->busy_warming = true;
             }
-            std::reverse(pr->transactions.begin(), pr->transactions.end());
-        }
 
-        JsonValue recv_res;
-        if (call_verus_rpc(cfg, "listreceivedbyaddress", {
-                JsonValue::make_number(0),
-                JsonValue::make_bool(true),
-                JsonValue::make_bool(true)
-            }, recv_res, err, 8000) && recv_res.is_array()) {
-            for (const auto& item : recv_res.arr_val) {
-                AddrEntry a;
-                a.address = item.get_string("address", "");
-                a.label = item.get_string("account", "");
-                a.amount = item.get_double("amount", 0.0);
-                a.confirmations = item.get_int64("confirmations", 0);
-                if (!a.address.empty()) pr->addresses.push_back(std::move(a));
+            if (!pr->busy_warming) {
+                JsonValue recv_res;
+                if (call_verus_rpc(cfg, "listreceivedbyaddress", {
+                        JsonValue::make_number(0),
+                        JsonValue::make_bool(true),
+                        JsonValue::make_bool(true)
+                    }, recv_res, err, 25000, &rpc_code, &http_status, &timed_out) && recv_res.is_array()) {
+                    for (const auto& item : recv_res.arr_val) {
+                        AddrEntry a;
+                        a.address = item.get_string("address", "");
+                        a.label = item.get_string("account", "");
+                        a.amount = item.get_double("amount", 0.0);
+                        a.confirmations = item.get_int64("confirmations", 0);
+                        if (!a.address.empty()) pr->addresses.push_back(std::move(a));
+                    }
+                } else if (http_status == 500 || rpc_code == -28 || timed_out) {
+                    pr->busy_warming = true;
+                }
             }
         }
 
@@ -943,7 +1014,8 @@ void start_verusd_node() {
         return;
     }
 
-    std::wstring cmdline = L"\"" + verusd_path + L"\" -chain=VRSC -datadir=\"" + datadir + L"\" -server=1";
+    std::wstring cmdline = L"\"" + verusd_path + L"\" -chain=VRSC -datadir=\"" + datadir +
+                           L"\" -server=1 -rpcworkqueue=256 -rpcthreads=16";
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -976,8 +1048,8 @@ void start_verusd_node() {
     g_daemon_process = pi.hProcess;
     g_daemon_pid = pi.dwProcessId;
     set_progress_bar(true, true, 0, L"Avvio di verusd.exe e caricamento blocchi in corso...");
-    append_console_log(L"[Sistema] Avviato verusd.exe (-datadir=\"" + datadir + L"\")\r\n");
-    trigger_poll();
+    append_console_log(L"[Sistema] Avviato verusd.exe (-datadir=\"" + datadir + L"\" -rpcworkqueue=256 -rpcthreads=16)\r\n");
+    trigger_poll(true);
 }
 
 void stop_verusd_node() {
@@ -1321,16 +1393,22 @@ void run_send_transaction() {
 void run_console_command() {
     std::string raw = trim_copy(wide_to_utf8(get_window_text_w(g_edit_console_in)));
     if (raw.empty()) return;
+    if (g_console_busy.exchange(true)) {
+        append_console_log(L"[Sistema] Attendi il completamento del comando precedente...\r\n\r\n");
+        return;
+    }
 
     std::string method;
     std::vector<JsonValue> params;
     std::string perr;
     if (!parse_cli_command(raw, method, params, perr)) {
+        g_console_busy = false;
         append_console_log(L"> " + utf8_to_wide(raw) + L"\r\n[Errore] " + utf8_to_wide(perr) + L"\r\n\r\n");
         return;
     }
 
     SetWindowTextW(g_edit_console_in, L"");
+    EnableWindow(g_btn_console_run, FALSE);
     append_console_log(L"> " + utf8_to_wide(raw) + L"\r\n");
     set_progress_bar(true, true, 0, L"Esecuzione comando RPC (" + utf8_to_wide(method) + L")...");
 
@@ -1398,6 +1476,11 @@ void paint_header(HWND hwnd, HDC hdc) {
             status_line = buf;
             SetTextColor(hdc, RGB(253, 224, 71));
         }
+    } else if (snap.busy_warming) {
+        status_line = utf8_to_wide(snap.error_msg.empty()
+            ? "Nodo occupato (caricamento blocchi o rescan in corso)..."
+            : snap.error_msg);
+        SetTextColor(hdc, RGB(253, 224, 71));
     } else if (snap.daemon_running) {
         status_line = L"Avvio di verusd.exe in corso... verifica blocchi e wallet.";
         SetTextColor(hdc, RGB(253, 224, 71));
@@ -1589,8 +1672,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                                       FIXED_PITCH | FF_MODERN, L"Consolas");
 
             create_all_controls(hwnd, hInst);
-            SetTimer(hwnd, TIMER_POLL, 3000, nullptr);
-            trigger_poll();
+            SetTimer(hwnd, TIMER_POLL, 5000, nullptr);
+            trigger_poll(true);
             return 0;
         }
 
@@ -1630,7 +1713,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_TIMER: {
             if (wParam == TIMER_POLL) {
-                trigger_poll();
+                if (g_busy_operation.load() || g_console_busy.load() ||
+                    g_stopping_node.load() || g_params_downloading.load()) {
+                    return 0;
+                }
+                int backoff = g_poll_backoff_ticks.load();
+                if (backoff > 0) {
+                    g_poll_backoff_ticks.fetch_sub(1);
+                    return 0;
+                }
+                trigger_poll(false);
             }
             return 0;
         }
@@ -1677,13 +1769,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     case IDC_BTN_REFRESH:
                         g_manual_refresh = true;
                         set_progress_bar(true, true, 0, L"Aggiornamento stato nodo, saldi e transazioni...");
-                        trigger_poll();
+                        trigger_poll(true);
                         break;
                     case IDC_CHK_PORTABLE:
                         SetWindowTextW(g_lbl_datadir, (L"Cartella dati attiva: " + get_active_datadir_w()).c_str());
                         g_manual_refresh = true;
                         set_progress_bar(true, true, 0, L"Verifica stato nodo nella cartella selezionata...");
-                        trigger_poll();
+                        trigger_poll(true);
                         break;
                     case IDC_BTN_OPEN_DATADIR: {
                         std::wstring dir = get_active_datadir_w();
@@ -1747,40 +1839,64 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 bool addr_changed = false;
                 {
                     std::lock_guard<std::mutex> lk(g_state_mutex);
-                    if (pr->transactions.size() != g_all_transactions.size() ||
-                        (!pr->transactions.empty() && !g_all_transactions.empty() &&
-                         (pr->transactions.front().txid != g_all_transactions.front().txid ||
-                          pr->transactions.front().confirmations != g_all_transactions.front().confirmations))) {
-                        g_all_transactions = pr->transactions;
-                        tx_changed = true;
-                    } else if (pr->connected && g_all_transactions.empty() && pr->transactions.empty()) {
-                        tx_changed = false;
-                    }
-                    if (pr->addresses.size() != g_all_addresses.size()) {
-                        g_all_addresses = pr->addresses;
-                        addr_changed = true;
-                    } else {
-                        for (size_t i = 0; i < pr->addresses.size(); ++i) {
-                            if (pr->addresses[i].address != g_all_addresses[i].address ||
-                                pr->addresses[i].amount != g_all_addresses[i].amount) {
-                                g_all_addresses = pr->addresses;
-                                addr_changed = true;
-                                break;
+                    if (pr->lists_fetched) {
+                        g_last_tx_blocks = pr->blocks;
+                        g_last_tx_count = pr->txcount;
+                        if (pr->transactions.size() != g_all_transactions.size() ||
+                            (!pr->transactions.empty() && !g_all_transactions.empty() &&
+                             (pr->transactions.front().txid != g_all_transactions.front().txid ||
+                              pr->transactions.front().confirmations != g_all_transactions.front().confirmations))) {
+                            g_all_transactions = pr->transactions;
+                            tx_changed = true;
+                        }
+                        if (pr->addresses.size() != g_all_addresses.size()) {
+                            g_all_addresses = pr->addresses;
+                            addr_changed = true;
+                        } else {
+                            for (size_t i = 0; i < pr->addresses.size(); ++i) {
+                                if (pr->addresses[i].address != g_all_addresses[i].address ||
+                                    pr->addresses[i].amount != g_all_addresses[i].amount) {
+                                    g_all_addresses = pr->addresses;
+                                    addr_changed = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                    g_latest_poll = *pr;
+
+                    if (pr->busy_warming && !pr->connected) {
+                        // Preserve last known chain/balance numbers while node is busy/rescanning
+                        g_latest_poll.connected = false;
+                        g_latest_poll.busy_warming = true;
+                        g_latest_poll.daemon_running = pr->daemon_running;
+                        g_latest_poll.error_msg = pr->error_msg;
+                    } else {
+                        if (!pr->connected && !pr->daemon_running) {
+                            g_last_tx_blocks = -1;
+                            g_last_tx_count = -1;
+                        }
+                        g_latest_poll = *pr;
+                    }
                 }
 
-                EnableWindow(g_btn_start, !pr->connected && !pr->daemon_running);
-                EnableWindow(g_btn_stop, pr->connected || pr->daemon_running);
+                if (pr->busy_warming) {
+                    g_poll_backoff_ticks = 2; // wait ~15s before next automatic poll
+                } else {
+                    g_poll_backoff_ticks = 0;
+                }
+
+                EnableWindow(g_btn_start, !pr->connected && !pr->daemon_running && !pr->busy_warming);
+                EnableWindow(g_btn_stop, pr->connected || pr->daemon_running || pr->busy_warming);
 
                 if (tx_changed) populate_tx_listview();
                 if (addr_changed) populate_addr_listview();
 
                 bool manual = g_manual_refresh.exchange(false);
-                if (!g_busy_operation.load() && !g_params_downloading.load() && !g_stopping_node.load()) {
-                    if (pr->connected) {
+                if (!g_busy_operation.load() && !g_console_busy.load() &&
+                    !g_params_downloading.load() && !g_stopping_node.load()) {
+                    if (pr->busy_warming) {
+                        set_progress_bar(true, true, 0, L"Nodo occupato (caricamento blocchi / rescan in corso), attendo...");
+                    } else if (pr->connected) {
                         double pct = pr->verification_progress * 100.0;
                         if (pct > 99.95 && pr->blocks >= pr->headers && pr->headers > 0) {
                             set_progress_bar(true, false, 100, manual ? L"Aggiornamento completato · Nodo sincronizzato" : L"Nodo sincronizzato · Pronto");
@@ -1806,8 +1922,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_APP_STOP_DONE: {
             g_stopping_node = false;
+            {
+                std::lock_guard<std::mutex> lk(g_state_mutex);
+                g_last_tx_blocks = -1;
+                g_last_tx_count = -1;
+            }
             set_progress_bar(false, false, 0, L"Nodo arrestato.");
-            trigger_poll();
+            trigger_poll(true);
             return 0;
         }
 
@@ -1821,7 +1942,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 if (res->ok) {
                     SetWindowTextW(g_edit_wif, L"");
                     MessageBoxW(hwnd, utf8_to_wide(res->message).c_str(), L"Importazione completata", MB_ICONINFORMATION);
-                    trigger_poll();
+                    trigger_poll(true);
                 } else {
                     MessageBoxW(hwnd, utf8_to_wide(res->message).c_str(), L"Errore importprivkey", MB_ICONERROR);
                 }
@@ -1839,7 +1960,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 set_progress_bar(res->ok, false, res->ok ? 100 : 0, utf8_to_wide(res->message));
                 if (res->ok) {
                     MessageBoxW(hwnd, L"Rescan dal blocco 0 completato. Lo storico è aggiornato.", L"Rescan completato", MB_ICONINFORMATION);
-                    trigger_poll();
+                    trigger_poll(true);
                 } else {
                     MessageBoxW(hwnd, utf8_to_wide(res->message).c_str(), L"Errore Rescan", MB_ICONERROR);
                 }
@@ -1858,7 +1979,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     copy_to_clipboard(hwnd, addr_w);
                     SetWindowTextW(g_lbl_import_status, (L"Nuovo indirizzo creato e copiato: " + addr_w).c_str());
                     set_progress_bar(true, false, 100, L"Nuovo indirizzo generato e copiato.");
-                    trigger_poll();
+                    trigger_poll(true);
                 } else {
                     set_progress_bar(false, false, 0, utf8_to_wide(res->message));
                     MessageBoxW(hwnd, utf8_to_wide(res->message).c_str(), L"Errore", MB_ICONERROR);
@@ -1880,7 +2001,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     SetWindowTextW(g_edit_send_comment, L"");
                     set_progress_bar(true, false, 100, L"Transazione inviata con successo.");
                     MessageBoxW(hwnd, msg.c_str(), L"Invio completato", MB_ICONINFORMATION);
-                    trigger_poll();
+                    trigger_poll(true);
                 } else {
                     SetWindowTextW(g_lbl_send_status, utf8_to_wide(res->message).c_str());
                     set_progress_bar(false, false, 0, utf8_to_wide(res->message));
@@ -1893,13 +2014,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_APP_CONSOLE_DONE: {
             auto* res = reinterpret_cast<RpcActionResult*>(lParam);
+            g_console_busy = false;
+            EnableWindow(g_btn_console_run, TRUE);
             if (res) {
                 if (res->ok) {
                     set_progress_bar(true, false, 100, L"Comando RPC (" + utf8_to_wide(res->command) + L") completato.");
                     append_console_log(utf8_to_wide(res->message) + L"\r\n\r\n");
                     if (res->command == "importprivkey" || res->command == "sendtoaddress" ||
                         res->command == "rescanfromheight" || res->command == "getnewaddress") {
-                        trigger_poll();
+                        trigger_poll(true);
                     }
                 } else {
                     set_progress_bar(false, false, 0, L"Errore comando RPC (" + utf8_to_wide(res->command) + L").");

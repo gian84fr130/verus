@@ -13,8 +13,8 @@
 #include <boost/thread.hpp>
 #include <boost/scoped_ptr.hpp>
 
-static const int DEFAULT_HTTP_THREADS=4;
-static const int DEFAULT_HTTP_WORKQUEUE=16;
+static const int DEFAULT_HTTP_THREADS=16;
+static const int DEFAULT_HTTP_WORKQUEUE=256;
 static const int DEFAULT_HTTP_SERVER_TIMEOUT=30;
 
 struct evhttp_request;

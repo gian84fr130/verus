@@ -413,6 +413,8 @@ struct RpcConfig {
     uint16_t port = 27486;
     std::string user;
     std::string password;
+    bool has_workqueue = false;
+    bool has_threads = false;
 };
 
 inline RpcConfig parse_vrsc_conf(const std::string& content) {
@@ -431,6 +433,8 @@ inline RpcConfig parse_vrsc_conf(const std::string& content) {
         if (key == "rpcuser") cfg.user = val;
         else if (key == "rpcpassword") cfg.password = val;
         else if (key == "rpcconnect" && !val.empty()) cfg.host = val;
+        else if (key == "rpcworkqueue" && !val.empty()) cfg.has_workqueue = true;
+        else if (key == "rpcthreads" && !val.empty()) cfg.has_threads = true;
         else if (key == "rpcport") {
             long p = std::strtol(val.c_str(), nullptr, 10);
             if (p > 0 && p <= 65535) cfg.port = static_cast<uint16_t>(p);

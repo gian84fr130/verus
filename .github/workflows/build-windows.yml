@@ -1,0 +1,99 @@
+name: Build VerusCoin Windows (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'verus-A/**'
+      - 'VerusCoin-1.3.0/**'
+      - '.github/workflows/build-windows.yml'
+
+jobs:
+  build-win64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect source directory
+        id: src
+        run: |
+          if [ -f "verus-A/zcutil/build-win.sh" ]; then
+            echo "dir=verus-A" >> "$GITHUB_OUTPUT"
+          elif [ -f "VerusCoin-1.3.0/zcutil/build-win.sh" ]; then
+            echo "dir=VerusCoin-1.3.0" >> "$GITHUB_OUTPUT"
+          elif [ -f "zcutil/build-win.sh" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "Could not find zcutil/build-win.sh" >&2
+            exit 1
+          fi
+
+      - name: Install Windows cross-compile dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf \
+            automake \
+            bsdmainutils \
+            build-essential \
+            cmake \
+            curl \
+            g++-mingw-w64-x86-64 \
+            git \
+            libc6-dev \
+            libtool \
+            m4 \
+            make \
+            mingw-w64 \
+            patch \
+            pkg-config \
+            python3 \
+            unzip \
+            wget \
+            zip \
+            zlib1g-dev
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+
+      - name: Cache depends build and sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.src.outputs.dir }}/depends/sources
+            ${{ steps.src.outputs.dir }}/depends/built
+            ${{ steps.src.outputs.dir }}/depends/x86_64-w64-mingw32
+          key: verus-win64-depends-${{ hashFiles('verus-A/depends/**', 'VerusCoin-1.3.0/depends/**', 'depends/**') }}
+          restore-keys: |
+            verus-win64-depends-
+
+      - name: Ensure build scripts are executable
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          find . -type f \( -name "*.sh" -o -name "autogen*" -o -name "config.guess" -o -name "config.sub" \) -exec chmod +x {} +
+
+      - name: Cross-compile VerusCoin for Windows (x86_64-w64-mingw32)
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          ./zcutil/build-win.sh -j$(nproc)
+
+      - name: Package portable Windows executables (.exe)
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          OUT_DIR="$GITHUB_WORKSPACE/dist-win64"
+          mkdir -p "$OUT_DIR"
+          for bin in verusd.exe verus.exe verus-tx.exe wallet-utility.exe; do
+            if [ -f "src/$bin" ]; then
+              x86_64-w64-mingw32-strip -s "src/$bin" -o "$OUT_DIR/$bin"
+            fi
+          done
+          ls -lh "$OUT_DIR"
+
+      - name: Upload Windows .exe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: veruscoin-1.3.0-win64-exe
+          path: dist-win64/*.exe
+          if-no-files-found: error

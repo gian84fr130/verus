@@ -3721,11 +3721,14 @@ void CWallet::RescanWallet()
 {
     if (needsRescan)
     {
-        CBlockIndex *start = chainActive.Height() > 0 ? chainActive[1] : NULL;
+        CBlockIndex *start = chainActive.Genesis();
         if (start)
             ScanForWalletTransactions(start, true);
-        needsRescan = false;
-        CWalletDB(strWalletFile).WriteNeedsRescan(false);
+        if (!ShutdownRequested())
+        {
+            needsRescan = false;
+            CWalletDB(strWalletFile).WriteNeedsRescan(false);
+        }
     }
 }
 
@@ -4653,10 +4656,14 @@ void CWallet::WitnessNoteCommitment(std::vector<uint256> commitments,
  */
 int CWallet::ScanForWalletTransactions(CBlockIndex* pindexStart, bool fUpdate)
 {
+    if (!pindexStart)
+        return 0;
+
     LOCK2(cs_main, cs_wallet);
     int ret = 0;
     int64_t nNow = GetTime();
     const CChainParams& chainParams = Params();
+    bool fInterrupted = false;
 
     CBlockIndex* pindex = pindexStart;
 
@@ -4681,6 +4688,7 @@ int CWallet::ScanForWalletTransactions(CBlockIndex* pindexStart, bool fUpdate)
         {
             //exit loop if trying to shutdown
             if (ShutdownRequested()) {
+                fInterrupted = true;
                 break;
             }
 
@@ -4730,6 +4738,11 @@ int CWallet::ScanForWalletTransactions(CBlockIndex* pindexStart, bool fUpdate)
                     LogPrintf("Rescanning... WriteToDisk failed to update Sapling note data for: %s\n", hash.ToString());
                 }
             }
+        }
+
+        if (fInterrupted) {
+            needsRescan = true;
+            walletdb.WriteNeedsRescan(true);
         }
 
         ShowProgress(_("Rescanning..."), 100); // hide progress dialog in GUI

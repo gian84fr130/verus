@@ -2187,6 +2187,10 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             pwalletMain->ClearNoteWitnessCache();
             pindexRescan = chainActive.Genesis();
         }
+        else if (pwalletMain->needsRescan)
+        {
+            pindexRescan = chainActive.Genesis();
+        }
         else
         {
             CWalletDB walletdb(strWalletFile);
@@ -2204,6 +2208,11 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             pwalletMain->ScanForWalletTransactions(pindexRescan, true);
             LogPrintf(" rescan      %15dms\n", GetTimeMillis() - nStart);
             pwalletMain->SetBestChain(chainActive.GetLocator());
+            if (pwalletMain->needsRescan && !ShutdownRequested())
+            {
+                pwalletMain->needsRescan = false;
+                CWalletDB(strWalletFile).WriteNeedsRescan(false);
+            }
             CWalletDB::IncrementUpdateCounter();
 
             // Restore wallet transaction metadata after -zapwallettxes=1

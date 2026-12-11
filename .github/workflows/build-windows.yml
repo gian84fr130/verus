@@ -73,7 +73,7 @@ jobs:
       - name: Ensure build scripts are executable
         working-directory: ${{ steps.src.outputs.dir }}
         run: |
-          find . -type f \( -name "*.sh" -o -name "autogen*" -o -name "config.guess" -o -name "config.sub" \) -exec chmod +x {} +
+          find . -type f \( -name "*.sh" -o -name "*.py" -o -name "autogen*" -o -name "config.guess" -o -name "config.sub" -o -name "build_detect_platform" -o -name "listassetchain*" \) -exec chmod +x {} +
 
       - name: Cross-compile VerusCoin for Windows (x86_64-w64-mingw32)
         working-directory: ${{ steps.src.outputs.dir }}

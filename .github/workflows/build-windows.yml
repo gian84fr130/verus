@@ -117,8 +117,7 @@ jobs:
             '1. Estrai tutti i file .exe di questa cartella in una directory (anche su chiavetta USB).' \
             '2. Avvia "verus-wallet-gui.exe" con doppio click per aprire l'\''interfaccia grafica.' \
             '3. Se e'\'' il primo avvio su questo PC, clicca "Scarica Parametri Zcash" (richiesto da verusd).' \
-            '4. Clicca "Avvia Nodo": la GUI crea automaticamente la configurazione VRSC.conf' \
-            '   nella cartella portatile .\data\VRSC (o in %APPDATA%\Komodo\VRSC se preferisci).' \
+            '4. Una volta presenti i parametri Zcash, la GUI avvia verusd.exe in automatico e scarica/aggiorna la blockchain in background.' \
             '5. Nella scheda "Importa Chiave (importprivkey)" puoi importare la chiave WIF del tuo' \
             '   indirizzo pubblico trasparente (R...) con rescan completo dal blocco 0.' \
             > "$OUT_DIR/LEGGIMI-PORTATILE.txt"

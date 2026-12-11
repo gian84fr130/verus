@@ -225,6 +225,7 @@ std::atomic<bool> g_params_downloading{false};
 std::atomic<bool> g_manual_refresh{false};
 std::atomic<bool> g_force_full_poll{true};
 std::atomic<int> g_poll_backoff_ticks{0};
+std::atomic<bool> g_auto_start_pending{true};
 std::atomic<bool> g_stopping_node{false};
 std::atomic<bool> g_closing{false};
 
@@ -977,13 +978,19 @@ void set_progress_bar(bool active, bool indeterminate, int percent, const std::w
     }
 }
 
-void start_verusd_node() {
+void start_verusd_node(bool auto_mode = false) {
     if (is_managed_daemon_running()) {
-        MessageBoxW(g_hwnd, L"Il nodo verusd.exe è già in esecuzione.", L"VerusCoin Wallet", MB_ICONINFORMATION);
+        if (!auto_mode) {
+            MessageBoxW(g_hwnd, L"Il nodo verusd.exe è già in esecuzione.", L"VerusCoin Wallet", MB_ICONINFORMATION);
+        }
         return;
     }
 
     if (!are_zcash_params_present()) {
+        if (auto_mode) {
+            set_progress_bar(false, false, 0, L"Parametri Zcash mancanti: clicca 'Scarica Parametri Zcash' per avviare la sincronizzazione.");
+            return;
+        }
         int ans = MessageBoxW(
             g_hwnd,
             L"I parametri crittografici Zcash (~1.7 GB) non sono ancora presenti in %APPDATA%\\ZcashParams.\n"
@@ -998,11 +1005,13 @@ void start_verusd_node() {
 
     std::wstring verusd_path = get_exe_dir() + L"\\verusd.exe";
     if (!file_exists_w(verusd_path)) {
-        MessageBoxW(
-            g_hwnd,
-            (L"File non trovato:\n" + verusd_path + L"\n\nMetti verus-wallet-gui.exe nella stessa cartella di verusd.exe.").c_str(),
-            L"verusd.exe non trovato",
-            MB_ICONERROR);
+        if (!auto_mode) {
+            MessageBoxW(
+                g_hwnd,
+                (L"File non trovato:\n" + verusd_path + L"\n\nMetti verus-wallet-gui.exe nella stessa cartella di verusd.exe.").c_str(),
+                L"verusd.exe non trovato",
+                MB_ICONERROR);
+        }
         return;
     }
 
@@ -1010,7 +1019,9 @@ void start_verusd_node() {
     std::wstring conf_path = get_active_conf_path_w();
     std::string conf_err;
     if (!ensure_vrsc_conf_exists(datadir, conf_path, conf_err)) {
-        MessageBoxW(g_hwnd, utf8_to_wide(conf_err).c_str(), L"Errore configurazione", MB_ICONERROR);
+        if (!auto_mode) {
+            MessageBoxW(g_hwnd, utf8_to_wide(conf_err).c_str(), L"Errore configurazione", MB_ICONERROR);
+        }
         return;
     }
 
@@ -1913,9 +1924,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     }
                 }
 
+                bool start_auto = false;
+                if (g_auto_start_pending.exchange(false)) {
+                    if (!pr->connected && !pr->daemon_running && !pr->busy_warming &&
+                        !g_stopping_node.load() && !g_params_downloading.load() && !g_closing.load()) {
+                        start_auto = true;
+                    }
+                }
+
                 RECT header_rc{0, 0, 4096, 84};
                 InvalidateRect(hwnd, &header_rc, FALSE);
                 delete pr;
+
+                if (start_auto) {
+                    start_verusd_node(true);
+                }
             }
             return 0;
         }
@@ -2052,6 +2075,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     EnableWindow(g_btn_fetch_params, FALSE);
                     set_progress_bar(true, false, 100, L"Parametri Zcash scaricati.");
                     MessageBoxW(hwnd, d->message.c_str(), L"Download completato", MB_ICONINFORMATION);
+                    start_verusd_node(true);
                 } else {
                     SetWindowTextW(g_btn_fetch_params, L"Scarica Parametri Zcash");
                     EnableWindow(g_btn_fetch_params, TRUE);

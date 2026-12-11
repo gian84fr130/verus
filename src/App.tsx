@@ -1272,7 +1272,7 @@ export default function App() {
                   <li>Sincronizza il repository su GitHub e avvia il workflow <strong>Build VerusCoin Windows (.exe)</strong>.</li>
                   <li>Scarica l&apos;artifact <code className="font-mono text-slate-900">veruscoin-1.3.0-win64-exe</code> e decomprimilo in qualsiasi cartella (anche chiavetta USB).</li>
                   <li>Fai doppio click su <code className="font-mono text-slate-900">verus-wallet-gui.exe</code> (nessun installer necessario).</li>
-                  <li>Al primo avvio premi <strong>Scarica Parametri Zcash</strong> e poi <strong>Avvia Nodo</strong>.</li>
+                  <li>Al primo avvio premi <strong>Scarica Parametri Zcash</strong>: subito dopo (e ad ogni apertura successiva) il nodo si avvia in automatico e scarica/aggiorna la blockchain in tempo reale.</li>
                 </ol>
               </div>
 

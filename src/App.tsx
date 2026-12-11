@@ -258,6 +258,13 @@ export default function App() {
   const [confTxIndex, setConfTxIndex] = useState(false);
   const [confPortableDir, setConfPortableDir] = useState(true);
 
+  // Unified operation progress bar
+  const [opProgress, setOpProgress] = useState<{
+    label: string;
+    percent?: number;
+    status: 'running' | 'done' | 'error';
+  } | null>(null);
+
   useEffect(() => {
     try {
       localStorage.setItem('verus_rpc_settings', JSON.stringify(rpc));
@@ -312,8 +319,10 @@ export default function App() {
   const refreshNodeData = useCallback(async () => {
     setLoadingNode(true);
     setConnectionError(null);
+    setOpProgress({ label: 'Connessione al nodo e aggiornamento stato in corso...', status: 'running' });
     try {
       const bc = (await callRpc('getblockchaininfo')) as BlockchainInfo;
+      setOpProgress({ label: 'Caricamento saldo e storico transazioni...', percent: 55, status: 'running' });
       const [wal, net, txs, addrs] = await Promise.all([
         callRpc('getwalletinfo') as Promise<WalletInfo>,
         callRpc('getnetworkinfo').catch(() => null) as Promise<{ connections?: number } | null>,
@@ -327,14 +336,16 @@ export default function App() {
       setAddresses(Array.isArray(addrs) ? addrs : []);
       setConnected(true);
       setShowConnectPanel(false);
+      setOpProgress({ label: 'Dati del nodo aggiornati', percent: 100, status: 'done' });
     } catch (err) {
       setConnected(false);
       const msg = err instanceof Error ? err.message : 'Connessione al nodo non riuscita.';
-      setConnectionError(
+      const readable =
         msg === 'Failed to fetch'
           ? 'Impossibile raggiungere il nodo locale dal browser (verusd fermo o CORS bloccato). Su Windows usa direttamente verus-wallet-gui.exe incluso nel pacchetto portatile.'
-          : msg,
-      );
+          : msg;
+      setConnectionError(readable);
+      setOpProgress({ label: 'Connessione RPC non riuscita', percent: 100, status: 'error' });
     } finally {
       setLoadingNode(false);
     }
@@ -398,21 +409,25 @@ export default function App() {
     }
     setImportBusy(true);
     setImportFeedback(null);
+    setOpProgress({
+      label: importRescan
+        ? 'Importazione chiave WIF e rescan dal blocco 0 in corso...'
+        : 'Importazione chiave WIF in corso...',
+      status: 'running',
+    });
     try {
       await callRpc('importprivkey', [wifKey.trim(), importLabel.trim(), importRescan]);
-      setImportFeedback({
-        ok: true,
-        text: importRescan
-          ? 'Chiave importata e rescan dal blocco 0 completato.'
-          : 'Chiave importata correttamente.',
-      });
+      const okMsg = importRescan
+        ? 'Chiave importata e rescan dal blocco 0 completato.'
+        : 'Chiave importata correttamente.';
+      setImportFeedback({ ok: true, text: okMsg });
       setWifKey('');
       await refreshNodeData();
+      setOpProgress({ label: okMsg, percent: 100, status: 'done' });
     } catch (err) {
-      setImportFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : 'Errore durante importprivkey.',
-      });
+      const msg = err instanceof Error ? err.message : 'Errore durante importprivkey.';
+      setImportFeedback({ ok: false, text: msg });
+      setOpProgress({ label: msg, percent: 100, status: 'error' });
     } finally {
       setImportBusy(false);
     }
@@ -421,12 +436,16 @@ export default function App() {
   const handleFullRescan = async () => {
     setRescanBusy(true);
     setRescanNotice(null);
+    setOpProgress({ label: 'Rescan completo dal blocco 0 in corso...', status: 'running' });
     try {
       await callRpc('rescanfromheight', [0]);
       setRescanNotice('Rescan completo dal blocco 0 completato.');
       await refreshNodeData();
+      setOpProgress({ label: 'Rescan completo dal blocco 0 completato', percent: 100, status: 'done' });
     } catch (err) {
-      setRescanNotice(err instanceof Error ? err.message : 'Errore durante rescanfromheight.');
+      const msg = err instanceof Error ? err.message : 'Errore durante rescanfromheight.';
+      setRescanNotice(msg);
+      setOpProgress({ label: msg, percent: 100, status: 'error' });
     } finally {
       setRescanBusy(false);
     }
@@ -445,6 +464,7 @@ export default function App() {
     }
     setSendBusy(true);
     setSendFeedback(null);
+    setOpProgress({ label: 'Firma e trasmissione transazione VRSC in corso...', status: 'running' });
     try {
       const txid = await callRpc('sendtoaddress', [
         sendTo.trim(),
@@ -461,12 +481,12 @@ export default function App() {
       setSendComment('');
       setConfirmSend(false);
       await refreshNodeData();
+      setOpProgress({ label: 'Transazione inviata con successo', percent: 100, status: 'done' });
     } catch (err) {
-      setSendFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : 'Errore invio transazione.',
-      });
+      const msg = err instanceof Error ? err.message : 'Errore invio transazione.';
+      setSendFeedback({ ok: false, text: msg });
       setConfirmSend(false);
+      setOpProgress({ label: msg, percent: 100, status: 'error' });
     } finally {
       setSendBusy(false);
     }
@@ -477,6 +497,7 @@ export default function App() {
     if (!trimmed) return;
     setConsoleBusy(true);
     const ts = new Date().toLocaleTimeString('it-IT');
+    setOpProgress({ label: `Esecuzione comando RPC: ${trimmed.split(' ')[0]}...`, status: 'running' });
     try {
       const { method, params } = parseCliInput(trimmed);
       const res = await callRpc(method, params);
@@ -494,17 +515,20 @@ export default function App() {
       if (['importprivkey', 'sendtoaddress', 'rescanfromheight', 'getnewaddress'].includes(method)) {
         await refreshNodeData();
       }
+      setOpProgress({ label: `Comando ${method} completato`, percent: 100, status: 'done' });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Errore esecuzione comando RPC.';
       setConsoleLog((prev) => [
         {
           id: Date.now(),
           command: trimmed,
-          output: err instanceof Error ? err.message : 'Errore esecuzione comando RPC.',
+          output: msg,
           isError: true,
           timestamp: ts,
         },
         ...prev,
       ]);
+      setOpProgress({ label: msg, percent: 100, status: 'error' });
     } finally {
       setConsoleBusy(false);
     }
@@ -619,6 +643,57 @@ export default function App() {
             </button>
           ))}
         </div>
+
+        {/* Global Operation Progress Bar */}
+        {(opProgress || (connected && blockchain?.verificationprogress !== undefined && blockchain.verificationprogress < 0.9995)) && (
+          <div className="bg-white border-b border-slate-200 px-6 py-2.5">
+            <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex-1 min-w-0 flex items-center justify-between gap-4 text-xs">
+                <span
+                  className={`font-medium truncate ${
+                    opProgress?.status === 'error'
+                      ? 'text-red-700'
+                      : opProgress?.status === 'done'
+                        ? 'text-green-700'
+                        : 'text-slate-700'
+                  }`}
+                >
+                  {opProgress
+                    ? opProgress.label
+                    : `Sincronizzazione blockchain in corso (${syncPct})`}
+                </span>
+                <span className="font-mono text-slate-500 shrink-0">
+                  {opProgress
+                    ? opProgress.percent !== undefined
+                      ? `${opProgress.percent}%`
+                      : 'In corso'
+                    : syncPct}
+                </span>
+              </div>
+              <div className="w-full sm:w-64 h-2 bg-slate-200 rounded-full overflow-hidden shrink-0">
+                {opProgress?.status === 'running' && opProgress.percent === undefined ? (
+                  <div className="h-full w-2/5 bg-blue-600 rounded-full progress-indeterminate" />
+                ) : (
+                  <div
+                    className={`h-full rounded-full transition-[width] duration-200 ${
+                      opProgress?.status === 'error'
+                        ? 'bg-red-600'
+                        : opProgress?.status === 'done'
+                          ? 'bg-green-600'
+                          : 'bg-blue-600'
+                    }`}
+                    style={{
+                      width: `${
+                        opProgress?.percent ??
+                        Math.min(100, Math.round((blockchain?.verificationprogress ?? 0) * 100))
+                      }%`,
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Optional RPC connection drawer */}
         {showConnectPanel && (
@@ -1262,7 +1337,10 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => downloadTextFile('VRSC.conf', vrscConfContent)}
+                    onClick={() => {
+                      setOpProgress({ label: 'Generazione e download VRSC.conf...', percent: 100, status: 'done' });
+                      downloadTextFile('VRSC.conf', vrscConfContent);
+                    }}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -1270,7 +1348,10 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => downloadTextFile('avvia-portatile.bat', portableBatContent)}
+                    onClick={() => {
+                      setOpProgress({ label: 'Generazione e download avvia-portatile.bat...', percent: 100, status: 'done' });
+                      downloadTextFile('avvia-portatile.bat', portableBatContent);
+                    }}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
                   >
                     <FolderDown className="h-3.5 w-3.5" />

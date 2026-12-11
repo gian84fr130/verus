@@ -85,7 +85,11 @@ enum ControlId {
     IDC_EDIT_CONSOLE_OUT,
     IDC_EDIT_CONSOLE_IN,
     IDC_BTN_CONSOLE_RUN,
-    IDC_LBL_CONSOLE_HINT
+    IDC_LBL_CONSOLE_HINT,
+
+    // Progress Bar
+    IDC_LBL_PROGRESS,
+    IDC_PROGRESS_BAR
 };
 
 constexpr UINT WM_APP_POLL_DONE = WM_APP + 1;
@@ -96,6 +100,7 @@ constexpr UINT WM_APP_PARAMS_PROGRESS = WM_APP + 5;
 constexpr UINT WM_APP_PARAMS_DONE = WM_APP + 6;
 constexpr UINT WM_APP_RESCAN_DONE = WM_APP + 7;
 constexpr UINT WM_APP_NEWADDR_DONE = WM_APP + 8;
+constexpr UINT WM_APP_STOP_DONE = WM_APP + 9;
 
 constexpr UINT_PTR TIMER_POLL = 1;
 
@@ -139,6 +144,7 @@ struct RpcActionResult {
 };
 
 struct ParamsProgress {
+    int percent = -1;
     std::wstring text;
 };
 
@@ -164,6 +170,8 @@ HWND g_chk_portable = nullptr;
 HWND g_btn_open_datadir = nullptr;
 HWND g_btn_fetch_params = nullptr;
 HWND g_lbl_datadir = nullptr;
+HWND g_lbl_progress = nullptr;
+HWND g_progress_bar = nullptr;
 HWND g_tab = nullptr;
 
 // Tab 0
@@ -211,6 +219,8 @@ WNDPROC g_orig_console_in_proc = nullptr;
 std::atomic<bool> g_poll_in_flight{false};
 std::atomic<bool> g_busy_operation{false};
 std::atomic<bool> g_params_downloading{false};
+std::atomic<bool> g_manual_refresh{false};
+std::atomic<bool> g_stopping_node{false};
 std::atomic<bool> g_closing{false};
 
 std::mutex g_state_mutex;
@@ -803,7 +813,11 @@ void layout_controls(int w, int h) {
 
     MoveWindow(g_lbl_datadir, margin, bar_y + 36, std::max(200, w - 2 * margin), 18, TRUE);
 
-    const int tab_y = bar_y + 60;
+    const int prog_bar_w = std::min(300, std::max(160, w / 3));
+    MoveWindow(g_lbl_progress, margin, bar_y + 58, std::max(160, w - 2 * margin - prog_bar_w - 12), 18, TRUE);
+    MoveWindow(g_progress_bar, w - margin - prog_bar_w, bar_y + 57, prog_bar_w, 18, TRUE);
+
+    const int tab_y = bar_y + 84;
     const int tab_h = std::max(200, h - tab_y - margin);
     const int tab_w = std::max(300, w - 2 * margin);
     MoveWindow(g_tab, margin, tab_y, tab_w, tab_h, TRUE);
@@ -868,6 +882,28 @@ void append_console_log(const std::wstring& text) {
     int len = GetWindowTextLengthW(g_edit_console_out);
     SendMessageW(g_edit_console_out, EM_SETSEL, static_cast<WPARAM>(len), static_cast<LPARAM>(len));
     SendMessageW(g_edit_console_out, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
+}
+
+void set_progress_bar(bool active, bool indeterminate, int percent, const std::wstring& status_text) {
+    if (g_lbl_progress) {
+        SetWindowTextW(g_lbl_progress, status_text.c_str());
+    }
+    if (!g_progress_bar) return;
+    LONG_PTR style = GetWindowLongPtrW(g_progress_bar, GWL_STYLE);
+    if (active && indeterminate) {
+        if (!(style & PBS_MARQUEE)) {
+            SetWindowLongPtrW(g_progress_bar, GWL_STYLE, style | PBS_MARQUEE);
+        }
+        SendMessageW(g_progress_bar, PBM_SETMARQUEE, TRUE, 30);
+    } else {
+        if (style & PBS_MARQUEE) {
+            SendMessageW(g_progress_bar, PBM_SETMARQUEE, FALSE, 0);
+            SetWindowLongPtrW(g_progress_bar, GWL_STYLE, style & ~PBS_MARQUEE);
+        }
+        SendMessageW(g_progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        int clamped = std::max(0, std::min(100, active ? percent : 0));
+        SendMessageW(g_progress_bar, PBM_SETPOS, static_cast<WPARAM>(clamped), 0);
+    }
 }
 
 void start_verusd_node() {
@@ -939,13 +975,16 @@ void start_verusd_node() {
     CloseHandle(pi.hThread);
     g_daemon_process = pi.hProcess;
     g_daemon_pid = pi.dwProcessId;
+    set_progress_bar(true, true, 0, L"Avvio di verusd.exe e caricamento blocchi in corso...");
     append_console_log(L"[Sistema] Avviato verusd.exe (-datadir=\"" + datadir + L"\")\r\n");
     trigger_poll();
 }
 
 void stop_verusd_node() {
     RpcConfig cfg = load_active_rpc_config();
+    g_stopping_node = true;
     EnableWindow(g_btn_stop, FALSE);
+    set_progress_bar(true, true, 0, L"Arresto sicuro di verusd.exe in corso...");
     std::thread([cfg]() {
         JsonValue res;
         std::string err;
@@ -954,7 +993,7 @@ void stop_verusd_node() {
             WaitForSingleObject(g_daemon_process, 8000);
         }
         if (g_hwnd && !g_closing.load()) {
-            trigger_poll();
+            PostMessageW(g_hwnd, WM_APP_STOP_DONE, 0, 0);
         }
     }).detach();
 }
@@ -1052,16 +1091,19 @@ bool download_https_file(const std::wstring& host,
             break;
         }
         downloaded += read_bytes;
-        if (downloaded - last_report >= 4 * 1024 * 1024) {
+        if (downloaded - last_report >= 512 * 1024) {
             last_report = downloaded;
             auto* prog = new ParamsProgress();
             double mb = static_cast<double>(downloaded) / (1024.0 * 1024.0);
             if (total_len > 0) {
                 double tot_mb = static_cast<double>(total_len) / (1024.0 * 1024.0);
+                int pct = static_cast<int>(std::min<uint64_t>(100, (downloaded * 100ULL) / total_len));
+                prog->percent = pct;
                 wchar_t msg[160];
-                swprintf(msg, 160, L"Download %s: %.1f / %.1f MB", label.c_str(), mb, tot_mb);
+                swprintf(msg, 160, L"Download %s: %d%% (%.1f / %.1f MB)", label.c_str(), pct, mb, tot_mb);
                 prog->text = msg;
             } else {
+                prog->percent = -1;
                 wchar_t msg[160];
                 swprintf(msg, 160, L"Download %s: %.1f MB", label.c_str(), mb);
                 prog->text = msg;
@@ -1096,6 +1138,7 @@ void start_fetch_zcash_params() {
     if (g_params_downloading.exchange(true)) return;
     EnableWindow(g_btn_fetch_params, FALSE);
     SetWindowTextW(g_btn_fetch_params, L"Download in corso...");
+    set_progress_bar(true, true, 0, L"Connessione a verus.io per parametri Zcash...");
 
     std::thread([]() {
         std::wstring dir = get_zcash_params_dir_w();
@@ -1153,9 +1196,11 @@ void run_import_privkey() {
     }
 
     EnableWindow(g_btn_import_key, FALSE);
-    SetWindowTextW(g_lbl_import_status, rescan
-        ? L"Importazione e rescan dal blocco 0 in corso... (può richiedere diversi minuti)"
-        : L"Importazione chiave in corso...");
+    std::wstring import_msg = rescan
+        ? L"Importazione chiave e rescan dal blocco 0 in corso... (può richiedere alcuni minuti)"
+        : L"Importazione chiave in corso...";
+    SetWindowTextW(g_lbl_import_status, import_msg.c_str());
+    set_progress_bar(true, true, 0, import_msg);
 
     RpcConfig cfg = load_active_rpc_config();
     std::thread([cfg, wif, label, rescan]() {
@@ -1193,6 +1238,7 @@ void run_full_rescan() {
 
     EnableWindow(g_btn_rescan_full, FALSE);
     SetWindowTextW(g_lbl_tx_hint, L"Rescan dal blocco 0 in corso... attendi il completamento.");
+    set_progress_bar(true, true, 0, L"Rescan completo dal blocco 0 in corso...");
     RpcConfig cfg = load_active_rpc_config();
     std::thread([cfg]() {
         auto* out = new RpcActionResult();
@@ -1209,6 +1255,7 @@ void run_full_rescan() {
 void run_new_address() {
     if (g_busy_operation.exchange(true)) return;
     EnableWindow(g_btn_new_addr, FALSE);
+    set_progress_bar(true, true, 0, L"Generazione nuovo indirizzo VRSC in corso...");
     RpcConfig cfg = load_active_rpc_config();
     std::thread([cfg]() {
         auto* out = new RpcActionResult();
@@ -1251,6 +1298,7 @@ void run_send_transaction() {
 
     EnableWindow(g_btn_send_tx, FALSE);
     SetWindowTextW(g_lbl_send_status, L"Invio transazione in corso...");
+    set_progress_bar(true, true, 0, L"Firma e trasmissione transazione VRSC in corso...");
     RpcConfig cfg = load_active_rpc_config();
     std::thread([cfg, to, amount, comment, sub_fee]() {
         auto* out = new RpcActionResult();
@@ -1284,6 +1332,7 @@ void run_console_command() {
 
     SetWindowTextW(g_edit_console_in, L"");
     append_console_log(L"> " + utf8_to_wide(raw) + L"\r\n");
+    set_progress_bar(true, true, 0, L"Esecuzione comando RPC (" + utf8_to_wide(method) + L")...");
 
     RpcConfig cfg = load_active_rpc_config();
     std::thread([cfg, method, params]() {
@@ -1393,6 +1442,10 @@ void create_all_controls(HWND hwnd, HINSTANCE hInst) {
     g_btn_open_datadir = mk(L"BUTTON", L"Apri Cartella", BS_PUSHBUTTON | WS_TABSTOP, 0, IDC_BTN_OPEN_DATADIR);
     g_btn_fetch_params = mk(L"BUTTON", L"Scarica Parametri Zcash", BS_PUSHBUTTON | WS_TABSTOP, 0, IDC_BTN_FETCH_PARAMS);
     g_lbl_datadir = mk(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, 0, IDC_LBL_DATADIR);
+    g_lbl_progress = mk(L"STATIC", L"Stato: Pronto", SS_LEFT | SS_ENDELLIPSIS, 0, IDC_LBL_PROGRESS);
+    g_progress_bar = mk(PROGRESS_CLASSW, L"", PBS_SMOOTH, 0, IDC_PROGRESS_BAR);
+    SendMessageW(g_progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+    SendMessageW(g_progress_bar, PBM_SETPOS, 0, 0);
 
     // Default to portable mode unless standard AppData VRSC.conf already exists and local .\data does not
     bool has_local_data = dir_exists_w(get_exe_dir() + L"\\data\\VRSC");
@@ -1622,10 +1675,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         stop_verusd_node();
                         break;
                     case IDC_BTN_REFRESH:
+                        g_manual_refresh = true;
+                        set_progress_bar(true, true, 0, L"Aggiornamento stato nodo, saldi e transazioni...");
                         trigger_poll();
                         break;
                     case IDC_CHK_PORTABLE:
                         SetWindowTextW(g_lbl_datadir, (L"Cartella dati attiva: " + get_active_datadir_w()).c_str());
+                        g_manual_refresh = true;
+                        set_progress_bar(true, true, 0, L"Verifica stato nodo nella cartella selezionata...");
                         trigger_poll();
                         break;
                     case IDC_BTN_OPEN_DATADIR: {
@@ -1721,10 +1778,36 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 if (tx_changed) populate_tx_listview();
                 if (addr_changed) populate_addr_listview();
 
+                bool manual = g_manual_refresh.exchange(false);
+                if (!g_busy_operation.load() && !g_params_downloading.load() && !g_stopping_node.load()) {
+                    if (pr->connected) {
+                        double pct = pr->verification_progress * 100.0;
+                        if (pct > 99.95 && pr->blocks >= pr->headers && pr->headers > 0) {
+                            set_progress_bar(true, false, 100, manual ? L"Aggiornamento completato · Nodo sincronizzato" : L"Nodo sincronizzato · Pronto");
+                        } else {
+                            wchar_t pbuf[160];
+                            swprintf(pbuf, 160, L"Sincronizzazione blockchain: %.2f%% (blocco %lld / %lld)",
+                                     pct, static_cast<long long>(pr->blocks), static_cast<long long>(pr->headers));
+                            set_progress_bar(true, false, static_cast<int>(pct), pbuf);
+                        }
+                    } else if (pr->daemon_running) {
+                        set_progress_bar(true, true, 0, L"Avvio di verusd.exe e caricamento blocchi in corso...");
+                    } else {
+                        set_progress_bar(false, false, 0, L"Stato: Nodo fermo (Pronto)");
+                    }
+                }
+
                 RECT header_rc{0, 0, 4096, 84};
                 InvalidateRect(hwnd, &header_rc, FALSE);
                 delete pr;
             }
+            return 0;
+        }
+
+        case WM_APP_STOP_DONE: {
+            g_stopping_node = false;
+            set_progress_bar(false, false, 0, L"Nodo arrestato.");
+            trigger_poll();
             return 0;
         }
 
@@ -1734,6 +1817,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             EnableWindow(g_btn_import_key, TRUE);
             if (res) {
                 SetWindowTextW(g_lbl_import_status, utf8_to_wide(res->message).c_str());
+                set_progress_bar(res->ok, false, res->ok ? 100 : 0, utf8_to_wide(res->message));
                 if (res->ok) {
                     SetWindowTextW(g_edit_wif, L"");
                     MessageBoxW(hwnd, utf8_to_wide(res->message).c_str(), L"Importazione completata", MB_ICONINFORMATION);
@@ -1752,6 +1836,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             EnableWindow(g_btn_rescan_full, TRUE);
             SetWindowTextW(g_lbl_tx_hint, L"Doppio click su una transazione per copiare il TXID negli appunti.");
             if (res) {
+                set_progress_bar(res->ok, false, res->ok ? 100 : 0, utf8_to_wide(res->message));
                 if (res->ok) {
                     MessageBoxW(hwnd, L"Rescan dal blocco 0 completato. Lo storico è aggiornato.", L"Rescan completato", MB_ICONINFORMATION);
                     trigger_poll();
@@ -1772,8 +1857,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     std::wstring addr_w = utf8_to_wide(res->message);
                     copy_to_clipboard(hwnd, addr_w);
                     SetWindowTextW(g_lbl_import_status, (L"Nuovo indirizzo creato e copiato: " + addr_w).c_str());
+                    set_progress_bar(true, false, 100, L"Nuovo indirizzo generato e copiato.");
                     trigger_poll();
                 } else {
+                    set_progress_bar(false, false, 0, utf8_to_wide(res->message));
                     MessageBoxW(hwnd, utf8_to_wide(res->message).c_str(), L"Errore", MB_ICONERROR);
                 }
                 delete res;
@@ -1791,10 +1878,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     SetWindowTextW(g_lbl_send_status, msg.c_str());
                     SetWindowTextW(g_edit_send_amount, L"");
                     SetWindowTextW(g_edit_send_comment, L"");
+                    set_progress_bar(true, false, 100, L"Transazione inviata con successo.");
                     MessageBoxW(hwnd, msg.c_str(), L"Invio completato", MB_ICONINFORMATION);
                     trigger_poll();
                 } else {
                     SetWindowTextW(g_lbl_send_status, utf8_to_wide(res->message).c_str());
+                    set_progress_bar(false, false, 0, utf8_to_wide(res->message));
                     MessageBoxW(hwnd, utf8_to_wide(res->message).c_str(), L"Errore invio", MB_ICONERROR);
                 }
                 delete res;
@@ -1806,12 +1895,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             auto* res = reinterpret_cast<RpcActionResult*>(lParam);
             if (res) {
                 if (res->ok) {
+                    set_progress_bar(true, false, 100, L"Comando RPC (" + utf8_to_wide(res->command) + L") completato.");
                     append_console_log(utf8_to_wide(res->message) + L"\r\n\r\n");
                     if (res->command == "importprivkey" || res->command == "sendtoaddress" ||
                         res->command == "rescanfromheight" || res->command == "getnewaddress") {
                         trigger_poll();
                     }
                 } else {
+                    set_progress_bar(false, false, 0, L"Errore comando RPC (" + utf8_to_wide(res->command) + L").");
                     append_console_log(L"[Errore] " + utf8_to_wide(res->message) + L"\r\n\r\n");
                 }
                 delete res;
@@ -1823,6 +1914,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             auto* p = reinterpret_cast<ParamsProgress*>(lParam);
             if (p) {
                 SetWindowTextW(g_btn_fetch_params, p->text.c_str());
+                set_progress_bar(true, p->percent < 0, p->percent >= 0 ? p->percent : 0, p->text);
                 delete p;
             }
             return 0;
@@ -1835,10 +1927,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 if (d->ok) {
                     SetWindowTextW(g_btn_fetch_params, L"Parametri Zcash OK");
                     EnableWindow(g_btn_fetch_params, FALSE);
+                    set_progress_bar(true, false, 100, L"Parametri Zcash scaricati.");
                     MessageBoxW(hwnd, d->message.c_str(), L"Download completato", MB_ICONINFORMATION);
                 } else {
                     SetWindowTextW(g_btn_fetch_params, L"Scarica Parametri Zcash");
                     EnableWindow(g_btn_fetch_params, TRUE);
+                    set_progress_bar(false, false, 0, L"Download parametri Zcash fallito.");
                     MessageBoxW(hwnd, d->message.c_str(), L"Errore Download", MB_ICONERROR);
                 }
                 delete d;
@@ -1896,7 +1990,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     INITCOMMONCONTROLSEX icex{};
     icex.dwSize = sizeof(icex);
-    icex.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
+    icex.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS;
     InitCommonControlsEx(&icex);
 
     WNDCLASSEXW wc{};

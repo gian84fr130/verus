@@ -10,3 +10,24 @@
     font-variant-numeric: tabular-nums;
   }
 }
+
+@keyframes verus-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.progress-indeterminate {
+  animation: verus-progress-slide 1.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-indeterminate {
+    animation: none;
+    transform: translateX(0);
+    width: 100%;
+  }
+}

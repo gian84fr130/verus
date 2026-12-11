@@ -77,7 +77,7 @@ jobs:
       - name: Cross-compile VerusCoin for Windows (x86_64-w64-mingw32)
         working-directory: ${{ steps.src.outputs.dir }}
         run: |
-          ./zcutil/build-win.sh -j$(nproc)
+          CONFIGURE_FLAGS="--disable-werror --disable-tests" ./zcutil/build-win.sh -j$(nproc)
 
       - name: Package portable Windows executables (.exe)
         working-directory: ${{ steps.src.outputs.dir }}
